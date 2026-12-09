@@ -3,8 +3,13 @@
 # The image Orbit hosting runs as it is: it listens on PORT (8080) on every interface,
 # answers GET /health, runs as uid 1000 on a read-only root (only /tmp is writable),
 # applies the Postgres migrations at start (scripts/start.mjs) and stops on SIGTERM.
+#
+# The base is pinned to an Alpine version Orbit's deploy scan can read (it cannot read
+# Alpine 3.25 yet), and pulled from the ECR mirror of Docker Hub (Docker Hub limits
+# anonymous pulls). The scan refuses critical findings, so the running image upgrades
+# its packages and leaves out npm, yarn and corepack: it starts with node alone.
 
-FROM node:24-alpine AS deps
+FROM public.ecr.aws/docker/library/node:24-alpine3.24 AS deps
 # Prisma's engines need OpenSSL on Alpine.
 RUN apk add --no-cache openssl
 WORKDIR /app
@@ -16,14 +21,14 @@ RUN npx prisma generate --schema prisma/postgres/schema.prisma
 
 # The Prisma CLI with everything it needs (migrate deploy runs it at start), at the version
 # package.json pins, with its engines fetched now: the running image cannot download anything.
-FROM node:24-alpine AS migrate
+FROM public.ecr.aws/docker/library/node:24-alpine3.24 AS migrate
 RUN apk add --no-cache openssl
 WORKDIR /migrate
 COPY package.json /tmp/package.json
 RUN npm install --no-audit --no-fund "prisma@$(node -p "require('/tmp/package.json').devDependencies.prisma")" \
  && node node_modules/prisma/build/index.js version > /dev/null
 
-FROM node:24-alpine AS build
+FROM public.ecr.aws/docker/library/node:24-alpine3.24 AS build
 RUN apk add --no-cache openssl
 WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1
@@ -31,8 +36,12 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 RUN npx next build
 
-FROM node:24-alpine AS run
-RUN apk add --no-cache openssl
+FROM public.ecr.aws/docker/library/node:24-alpine3.24 AS run
+RUN apk upgrade --no-cache \
+ && apk add --no-cache openssl \
+ && rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx \
+      /usr/local/lib/node_modules/corepack /usr/local/bin/corepack \
+      /opt/yarn-* /usr/local/bin/yarn /usr/local/bin/yarnpkg
 WORKDIR /app
 ENV NODE_ENV=production \
     PORT=8080 \
